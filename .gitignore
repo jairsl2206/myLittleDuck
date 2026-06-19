@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Estado local de Claude Code (no publicar)
+/.claude/

@@ -1,0 +1,4 @@
+# Enlaza estáticamente el CRT de MSVC para que duck.exe sea un binario único,
+# sin dependencias de runtime (no requiere el VC++ Redistributable).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

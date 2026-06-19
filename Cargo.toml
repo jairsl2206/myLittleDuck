@@ -1,0 +1,37 @@
+[package]
+name = "duck"
+version = "0.1.0"
+edition = "2021"
+description = "Simulador de presencia / anti-inactividad para Windows: mueve el cursor de forma natural, alterna ventanas y abre Notepad. No daña ni modifica archivos del usuario."
+license = "MIT"
+
+# El binario se llama `duck` -> en Windows produce `duck.exe`.
+[[bin]]
+name = "duck"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+enigo = "0.3"
+rand = "0.8"
+ctrlc = "3"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+
+# windows-sys solo se compila/usa en target Windows.
+# Se usa `windows-sys` (path `windows_sys::`) en vez de `windows` para NO colisionar
+# con el módulo local `windows` (src/windows.rs) y para compilar más rápido.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Binario pequeño y autónomo.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
