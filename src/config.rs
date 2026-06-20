@@ -10,42 +10,77 @@ use clap::{Parser, ValueEnum};
 #[command(
     name = "duck",
     version,
-    about = "Simula actividad humana (mouse, ventanas, Notepad) para evitar la inactividad. No daña archivos."
+    about = "Simula actividad humana (mouse, ventanas, Notepad) para evitar la inactividad. No daña archivos.",
+    long_about = "\
+duck — simulador de presencia para Windows
+
+Simula actividad humana (movimiento de cursor con curva Bézier, cambio de
+ventanas, apertura de Notepad) para evitar que el SO o aplicaciones detecten
+inactividad. Seguro: cualquier cambio de ventana se revierte a su estado
+previo; Notepad se cierra sin guardar (mata su proceso, no escribe al disco).
+
+CONTROL DEL USUARIO
+  Si el usuario mueve el cursor, duck pausa automáticamente hasta que lleve
+  ~3 segundos sin actividad, y luego reanuda. No hace falta interrumpir
+  el proceso ni teclear nada.
+
+MODOS  (--modo)
+  suave   – pausas largas, casi todo movimiento de cursor; mínima intrusión.
+  normal  – equilibrado entre mouse, ventanas y Notepad [por defecto].
+  intenso – pausas cortas, más cambios de ventana y apertura de Notepad.
+
+EJEMPLOS
+  duck -t 3600                         # 1 hora, modo normal
+  duck -t 7200 --modo intenso          # 2 horas, mayor frecuencia
+  duck -t 1800 --no-documentos         # sin abrir Notepad
+  duck -t 600  --dry-run               # simular sin mover el cursor real
+  duck -t 3600 --seed 42               # sesión reproducible (para pruebas)"
 )]
 pub struct Cli {
-    /// Duración total de la sesión, en segundos (requerido).
+    /// Duración total de la sesión en segundos (obligatorio). El proceso termina
+    /// automáticamente al cumplirse; Ctrl+C también detiene con resumen final.
     #[arg(short = 't', long = "tiempo")]
     pub tiempo: u64,
 
     /// Pausa mínima entre acciones, en segundos.
+    /// El intervalo real se elige al azar entre este valor y --intervalo-max,
+    /// escalado por el modo elegido.
     #[arg(long = "intervalo-min", default_value_t = 5)]
     pub intervalo_min: u64,
 
     /// Pausa máxima entre acciones, en segundos.
+    /// Debe ser >= --intervalo-min.
     #[arg(long = "intervalo-max", default_value_t = 30)]
     pub intervalo_max: u64,
 
-    /// Frecuencia / agresividad de las acciones.
+    /// Nivel de agresividad de las acciones (afecta frecuencia e intensidad).
+    /// Usa --help para ver la descripción de cada modo.
     #[arg(long = "modo", value_enum, default_value_t = Modo::Normal)]
     pub modo: Modo,
 
-    /// Desactiva la navegación entre ventanas.
+    /// Desactiva la navegación entre ventanas (foco, Alt+Tab, scroll,
+    /// minimizar/maximizar). Solo se moverá el cursor.
     #[arg(long = "no-ventanas", default_value_t = false)]
     pub no_ventanas: bool,
 
-    /// Desactiva la apertura de documentos (Notepad).
+    /// Desactiva la apertura de Notepad. Útil si no quieres que aparezca
+    /// ninguna ventana extra o si el Notepad de tu sistema no es compatible.
     #[arg(long = "no-documentos", default_value_t = false)]
     pub no_documentos: bool,
 
-    /// Teclea lorem ipsum en Notepad (opt-in). Sin este flag solo se abre y se cierra.
+    /// Teclea texto lorem ipsum en Notepad antes de cerrarlo (opt-in).
+    /// Sin este flag Notepad solo se abre brevemente y se cierra sin escribir.
     #[arg(long = "escribir-texto", default_value_t = false)]
     pub escribir_texto: bool,
 
-    /// Semilla para reproducibilidad. Sin ella, aleatoriedad por entropía del SO.
+    /// Semilla entera para el generador de números aleatorios.
+    /// Con la misma semilla y los mismos flags, la sesión es idéntica (útil
+    /// para reproducir comportamientos o automatizar pruebas).
     #[arg(long = "seed")]
     pub seed: Option<u64>,
 
-    /// Registra cada acción sin ejecutar input real (mouse/teclado/ventanas).
+    /// Registra cada acción en el log sin ejecutar input real (mouse/teclado/
+    /// ventanas). Útil para verificar la configuración sin afectar el escritorio.
     #[arg(long = "dry-run", default_value_t = false)]
     pub dry_run: bool,
 }
@@ -53,8 +88,11 @@ pub struct Cli {
 /// Modo de agresividad. Controla pesos de acciones y escala de los intervalos.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modo {
+    /// Pausas largas, casi todo movimiento de cursor, mínima intrusión en ventanas.
     Suave,
+    /// Equilibrado: mouse, cambios de ventana y Notepad con pausas moderadas.
     Normal,
+    /// Pausas cortas, más cambios de ventana y aperturas de Notepad.
     Intenso,
 }
 
@@ -72,6 +110,7 @@ pub struct ModeParams {
 }
 
 impl Modo {
+    /// Devuelve los parámetros concretos (pesos, escalas, rangos) para este modo.
     pub fn params(self) -> ModeParams {
         match self {
             // Suave: pausas largas, casi todo mouse, poca intrusión.

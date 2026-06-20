@@ -73,6 +73,8 @@ pub struct MouseController {
 }
 
 impl MouseController {
+    /// Crea un controlador de mouse. Con `dry_run = true` registra los
+    /// movimientos en el log sin enviar eventos reales al SO.
     pub fn new(dry_run: bool) -> Self {
         Self { dry_run }
     }

@@ -1,19 +1,24 @@
 //! Apertura de documentos de texto (Notepad), de forma inofensiva.
 //!
-//! Flujo: lanzar `notepad.exe` (documento NUEVO sin título) -> opcionalmente
-//! teclear lorem ipsum -> cerrar.
+//! Flujo: lanzar Notepad (documento NUEVO sin título) -> localizar NUESTRA
+//! ventana por PID -> traerla al frente -> opcionalmente teclear lorem ipsum ->
+//! cerrar matando NUESTRO proceso -> restaurar el foco previo.
 //!
-//! El cierre se hace matando el proceso que NOSOTROS lanzamos (`child.kill()`).
-//! Esto descarta el contenido sin mostrar el diálogo "¿Guardar?" y, sobre todo,
-//! sin escribir ningún archivo a disco. Nunca se abren ni modifican archivos
-//! existentes del usuario.
+//! El cierre mata el proceso que NOSOTROS lanzamos (`child.kill()`): descarta el
+//! contenido sin diálogo "¿Guardar?" y sin escribir ningún archivo a disco.
+//! Nunca se abren ni modifican archivos existentes del usuario.
 //!
-//! Seguridad del tecleo: antes de escribir comprobamos que la ventana en
-//! foreground pertenece a NUESTRO proceso de Notepad (comparando PID). Si el
-//! usuario cambió de ventana, se omite el tecleo para no escribir en otro sitio.
+//! Notepad de Windows 11 (instancia única con pestañas): cuando `notepad.exe` se
+//! resuelve por *app execution alias*, el proceso que lanzamos es un launcher que
+//! abre una pestaña en el Notepad ya existente y termina; nuestra `child` no
+//! posee ninguna ventana. En ese caso NO podemos teclear ni cerrar sin tocar las
+//! pestañas del usuario, así que lo detectamos (la ventana propia nunca aparece),
+//! lo avisamos UNA vez y desactivamos la acción para no seguir abriendo pestañas.
+//! Para evitarlo lanzamos primero el Notepad clásico de `System32`.
 
+use std::cell::Cell;
 use std::process::{Child, Command};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use log::{debug, warn};
@@ -40,21 +45,68 @@ pub fn lorem(n: usize) -> String {
     s
 }
 
+/// Capacidad detectada del Notepad disponible en esta máquina.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cap {
+    /// Aún no sondeado.
+    Unknown,
+    /// Notepad clásico: nuestro proceso posee su ventana; controlable y seguro.
+    Classic,
+    /// Notepad de pestañas/instancia única: no controlable sin tocar al usuario.
+    Unsupported,
+}
+
+/// Resultado de un intento de acción de documento (para métricas/logging).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DocOutcome {
+    /// Se abrió y se tecleó texto.
+    Typed,
+    /// Se abrió (sin teclear) y se cerró.
+    Opened,
+    /// Se abrió pero se omitió el tecleo por seguridad (foreground ajeno).
+    SkippedFg,
+    /// Notepad no controlable: acción desactivada, no se hizo nada intrusivo.
+    Unsupported,
+}
+
 /// Abre/cierra Notepad. `escribir_texto` activa el tecleo opcional.
 pub struct Docs {
     dry_run: bool,
     escribir_texto: bool,
+    /// Capacidad detectada (se memoriza entre llamadas; loop monohilo => `Cell`).
+    cap: Cell<Cap>,
 }
 
 impl Docs {
+    /// Crea el controlador de documentos.
+    /// Con `dry_run = true` registra las acciones sin lanzar ningún proceso.
+    /// Con `escribir_texto = true` teclea lorem ipsum antes de cerrar Notepad.
     pub fn new(dry_run: bool, escribir_texto: bool) -> Self {
         Self {
             dry_run,
             escribir_texto,
+            cap: Cell::new(Cap::Unknown),
         }
     }
 
-    pub fn open_notepad<R: Rng>(&self, enigo: &mut enigo::Enigo, rng: &mut R) -> Result<()> {
+    /// `false` cuando ya se detectó que el Notepad no es controlable. El
+    /// `Executor` lo consulta para dejar de elegir esta acción.
+    pub fn disponible(&self) -> bool {
+        self.cap.get() != Cap::Unsupported
+    }
+
+    /// Abre el Notepad clásico de System32, realiza la acción configurada
+    /// (esperar / teclear) y lo cierra matando el proceso propio sin guardar.
+    ///
+    /// En la primera llamada detecta si el Notepad del sistema es controlable
+    /// (proceso con ventana propia). Si es la variante de pestañas/instancia
+    /// única, desactiva la acción para no abrir pestañas en el Notepad del
+    /// usuario y devuelve [`DocOutcome::Unsupported`].
+    pub fn open_notepad<R: Rng>(
+        &self,
+        enigo: &mut enigo::Enigo,
+        rng: &mut R,
+    ) -> Result<DocOutcome> {
         if self.dry_run {
             debug!(
                 "[dry-run] abrir notepad{}",
@@ -64,19 +116,79 @@ impl Docs {
                     " + cerrar"
                 }
             );
-            return Ok(());
+            return Ok(if self.escribir_texto {
+                DocOutcome::Typed
+            } else {
+                DocOutcome::Opened
+            });
         }
 
-        let mut child: Child = Command::new("notepad.exe")
-            .spawn()
-            .context("no se pudo lanzar notepad.exe")?;
+        // Ya sabemos que no es controlable: no relanzamos nada (evita pestañas).
+        if self.cap.get() == Cap::Unsupported {
+            return Ok(DocOutcome::Unsupported);
+        }
+
+        // Recordar foreground previo (para restaurarlo) y ventanas actuales (diff).
+        let prev_fg = crate::windows::foreground_hwnd();
+        let before = crate::windows::snapshot_hwnds();
+
+        let mut child = spawn_notepad()?;
         let pid = child.id();
         debug!("notepad lanzado (pid={pid})");
 
-        // Esperar a que la ventana esté lista para recibir input.
-        std::thread::sleep(Duration::from_millis(rng.gen_range(600..1200)));
+        // Esperar a que NUESTRA ventana (misma PID) aparezca y esté lista.
+        match wait_for_window(pid, Duration::from_millis(2500)) {
+            Some(hwnd) => {
+                self.cap.set(Cap::Classic);
+                let outcome = self.operar_ventana(enigo, rng, pid, hwnd);
 
-        if self.escribir_texto {
+                // Cerrar = matar NUESTRO proceso: descarta sin diálogo ni disco.
+                match child.kill() {
+                    Ok(()) => {
+                        let _ = child.wait();
+                        debug!("notepad cerrado (pid={pid})");
+                    }
+                    Err(e) => warn!("no se pudo cerrar notepad (pid={pid}): {e}"),
+                }
+
+                restore_foreground(prev_fg);
+                Ok(outcome)
+            }
+            None => {
+                // Notepad de pestañas/instancia única: no controlable con seguridad.
+                self.cap.set(Cap::Unsupported);
+                warn!(
+                    "Notepad de instancia única/pestañas detectado (el proceso lanzado pid={pid} no posee ventana propia); desactivo la acción de documentos para no abrir pestañas en tu Notepad. Usa --no-documentos para silenciar este aviso."
+                );
+                // Limpieza best-effort: cerrar SOLO ventanas de Notepad nuevas
+                // (que no existían antes) — típicamente la que acabamos de abrir
+                // si no había Notepad previo. Si se fusionó como pestaña, no hay
+                // ventana nueva y no tocamos nada del usuario.
+                for h in crate::windows::new_notepad_windows(&before) {
+                    debug!("cierre best-effort de notepad nuevo (hwnd={h})");
+                    crate::windows::close_window(h);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                restore_foreground(prev_fg);
+                Ok(DocOutcome::Unsupported)
+            }
+        }
+    }
+
+    /// Con la ventana propia ya localizada: enfocar, (opcional) teclear, pausar.
+    fn operar_ventana<R: Rng>(
+        &self,
+        enigo: &mut enigo::Enigo,
+        rng: &mut R,
+        pid: u32,
+        hwnd: isize,
+    ) -> DocOutcome {
+        // Traer nuestra ventana al frente de forma fiable antes de teclear.
+        crate::windows::robust_focus(hwnd);
+        std::thread::sleep(Duration::from_millis(rng.gen_range(150..350)));
+
+        let outcome = if self.escribir_texto {
             // SEGURIDAD: teclear solo si el foreground es nuestro notepad.
             let fg = crate::windows::foreground_pid();
             if fg == pid {
@@ -85,25 +197,55 @@ impl Docs {
                 if let Err(e) = type_humanlike(enigo, rng, &texto) {
                     warn!("fallo tecleando en notepad (continuo): {e}");
                 }
+                DocOutcome::Typed
             } else {
                 warn!(
                     "el foreground (pid={fg}) no es nuestro notepad (pid={pid}); omito el tecleo por seguridad"
                 );
+                DocOutcome::SkippedFg
             }
-        }
+        } else {
+            DocOutcome::Opened
+        };
 
         // Pequeña pausa de "lectura" antes de cerrar.
-        std::thread::sleep(Duration::from_millis(rng.gen_range(500..1500)));
+        std::thread::sleep(Duration::from_millis(rng.gen_range(400..900)));
+        outcome
+    }
+}
 
-        // Cerrar = matar NUESTRO proceso: descarta sin diálogo y sin tocar disco.
-        match child.kill() {
-            Ok(()) => {
-                let _ = child.wait();
-                debug!("notepad cerrado (pid={pid})");
-            }
-            Err(e) => warn!("no se pudo cerrar notepad (pid={pid}): {e}"),
+/// Lanza el Notepad clásico de `System32` (proceso propio por ventana) y, si no
+/// existe, cae a `notepad.exe` por PATH.
+fn spawn_notepad() -> Result<Child> {
+    let clasico = std::env::var("SystemRoot")
+        .map(|r| format!("{r}\\System32\\notepad.exe"))
+        .unwrap_or_else(|_| "C:\\Windows\\System32\\notepad.exe".to_string());
+
+    Command::new(&clasico)
+        .spawn()
+        .or_else(|_| Command::new("notepad.exe").spawn())
+        .context("no se pudo lanzar notepad.exe")
+}
+
+/// Sondea hasta `timeout` (en pasos de 100 ms) buscando una ventana cuyo dueño
+/// sea `pid`. Devuelve su HWND o `None` si nunca aparece.
+fn wait_for_window(pid: u32, timeout: Duration) -> Option<isize> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(h) = crate::windows::window_for_pid(pid) {
+            return Some(h);
         }
-        Ok(())
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Devuelve el foco a la ventana que lo tenía antes de abrir Notepad.
+fn restore_foreground(prev_fg: isize) {
+    if prev_fg != 0 {
+        crate::windows::robust_focus(prev_fg);
     }
 }
 
@@ -141,5 +283,11 @@ mod tests {
         // n mayor que el nº de frases base no debe desbordar.
         let t = lorem(LOREM.len() + 3);
         assert!(!t.is_empty());
+    }
+
+    #[test]
+    fn docs_arranca_disponible() {
+        let d = Docs::new(true, false);
+        assert!(d.disponible());
     }
 }
